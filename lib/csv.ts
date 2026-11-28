@@ -1,4 +1,5 @@
 import type { Task } from "@/types";
+import { dueDateOf } from "./dueGroups";
 import { recurrenceLabel } from "./recurrence";
 
 /**
@@ -40,8 +41,10 @@ const pad = (n: number) => String(n).padStart(2, "0");
  */
 export function csvTimestamp(iso?: string | null): string {
   if (!iso) return "";
-  const d = new Date(iso);
-  if (isNaN(d.getTime())) return "";
+  // A date-only value means a local calendar day, not UTC midnight; raw
+  // `new Date("2026-11-28")` exports as the previous afternoon in the Americas.
+  const d = dueDateOf({ scheduledAt: iso });
+  if (!d) return "";
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
     d.getHours()
   )}:${pad(d.getMinutes())}`;

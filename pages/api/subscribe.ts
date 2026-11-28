@@ -12,17 +12,6 @@ const subscribeHandler = catchAsyncError(
     if (req.method !== "POST")
       return handleRes(res, 405, false, "Only POST requests are allowed");
 
-    // Unauthenticated write: distinct emails alone do not bound it, since a
-    // script can mint new ones as fast as the network allows.
-    if (!rateLimit(`subscribe:${clientKey(req)}`, 10, 10 * 60_000)) {
-      return handleRes(
-        res,
-        429,
-        false,
-        "Too many attempts. Please try again in a few minutes."
-      );
-    }
-
     const { email } = req.body || {};
     if (!email || typeof email !== "string" || !EMAIL_REGEX.test(email.trim())) {
       return handleRes(res, 400, false, "Please enter a valid email address");
@@ -46,6 +35,21 @@ const subscribeHandler = catchAsyncError(
     const existing = await Subscriber.findOne({ email: normalized });
     if (existing) {
       return handleRes(res, 409, false, "You are already subscribed");
+    }
+
+    // Unauthenticated write: distinct emails alone do not bound it, since a
+    // script can mint new ones as fast as the network allows. Count only a
+    // valid address that would actually create a row — ten typos or ten
+    // repeats of an existing address must not lock out a real new subscriber.
+    // The duplicate lookup above is indexed and read-only, so it can safely
+    // answer without spending the write budget.
+    if (!rateLimit(`subscribe:${clientKey(req)}`, 10, 10 * 60_000)) {
+      return handleRes(
+        res,
+        429,
+        false,
+        "Too many attempts. Please try again in a few minutes."
+      );
     }
 
     try {

@@ -118,6 +118,9 @@ export function loadFocusSessions(): FocusSession[] {
         taskId: typeof item.taskId === "string" ? item.taskId : null,
         minutes: Math.round(item.minutes),
       }))
+      // Expired entries were only pruned when a new session arrived, so an
+      // unused log kept displaying sessions older than the retention window.
+      .filter((item) => item.endedAt >= Date.now() - SESSION_RETENTION_MS)
       .slice(-MAX_SESSIONS);
   } catch {
     return [];
@@ -177,4 +180,55 @@ export function saveFocusGoal(minutes: number): void {
   } catch {
     // The goal simply falls back to the default after a refresh.
   }
+}
+
+/** Local calendar day keys keep the log aligned with the user's clock. */
+export function focusMinutesByDay(sessions: FocusSession[]): Map<string, number> {
+  const totals = new Map<string, number>();
+  for (const session of sessions) {
+    const date = new Date(session.endedAt);
+    if (isNaN(date.getTime())) continue;
+    const key = date.toDateString();
+    totals.set(key, (totals.get(key) || 0) + session.minutes);
+  }
+  return totals;
+}
+
+/** Oldest first, one entry per local day in the trailing window. */
+export function focusDayTotals(
+  sessions: FocusSession[],
+  days: number,
+  from: number = Date.now()
+): { date: Date; minutes: number }[] {
+  const totals = focusMinutesByDay(sessions);
+  const end = new Date(from);
+  end.setHours(0, 0, 0, 0);
+  const result: { date: Date; minutes: number }[] = [];
+  for (let offset = days - 1; offset >= 0; offset--) {
+    const date = new Date(end);
+    date.setDate(date.getDate() - offset);
+    result.push({ date, minutes: totals.get(date.toDateString()) || 0 });
+  }
+  return result;
+}
+
+/** Consecutive days reaching the goal, counting today only once it is met. */
+export function focusGoalStreak(
+  sessions: FocusSession[],
+  goal: number,
+  from: number = Date.now()
+): number {
+  if (goal <= 0) return 0;
+  const totals = focusMinutesByDay(sessions);
+  const cursor = new Date(from);
+  cursor.setHours(0, 0, 0, 0);
+  const met = (date: Date) => (totals.get(date.toDateString()) || 0) >= goal;
+  // Today is still in progress, so a streak formed through yesterday counts.
+  if (!met(cursor)) cursor.setDate(cursor.getDate() - 1);
+  let streak = 0;
+  while (met(cursor)) {
+    streak++;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
 }

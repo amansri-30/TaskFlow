@@ -397,12 +397,21 @@ const taskHandler = catchAsyncError(async (req: NextApiRequest, res: NextApiResp
         // loop used to live only in the date arm, so clearing a completed
         // recurring parent's due date left its pending occurrence dated — the
         // chain was half-cleared and re-anchored on the pre-clear day.
-        const pending = await Task.find({
-          user: task.user,
-          baseTaskId: task._id,
-          completed: false,
-          trashed: { $ne: true },
-        });
+        //
+        // The old one-level `baseTaskId: task._id` query missed chains whose
+        // intermediate occurrences were already completed: A -> B -> C with A
+        // and B done left C on the old date while A showed the new one. Reuse
+        // the traversal DELETE already relies on so every pending successor is
+        // moved, not just the first generation.
+        const pendingIds = await pendingDescendantIds(task);
+        const pending = pendingIds.length
+          ? await Task.find({
+              user: task.user,
+              _id: { $in: pendingIds },
+              completed: false,
+              trashed: { $ne: true },
+            })
+          : [];
         const movedTasks: any[] = [];
         if (deferTo === null) {
           moveDueDate(task, null);

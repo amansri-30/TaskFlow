@@ -1,4 +1,5 @@
 import type { CsvTaskSeed } from "./csvImport";
+import { nextOccurrenceDate } from "./recurrence";
 
 /**
  * iCalendar (RFC 5545) import: the read side of `lib/ics.ts`.
@@ -359,12 +360,16 @@ type ParsedRule = {
   recurrence: "daily" | "weekly" | "monthly" | null;
   monthlyDay?: number;
   until?: Date;
+  /** RFC COUNT includes the first occurrence; capped to bound the walk. */
+  count?: number;
 };
 
 /**
  * The subset of RRULE the app can represent. INTERVAL>1 has no equivalent in
  * the task model, so the event still imports but stops repeating rather than
  * silently becoming "every week" when the file said "every other week".
+ * COUNT is translatable into an end date, so it is kept instead of turning a
+ * three-occurrence series into an endless one.
  */
 function parseRRule(value: string): ParsedRule {
   const parts: Record<string, string> = {};
@@ -389,6 +394,15 @@ function parseRRule(value: string): ParsedRule {
   const interval = parts.INTERVAL ? Number(parts.INTERVAL) : 1;
   if (!isFinite(interval) || interval > 1) return { recurrence: null };
 
+  const count = parts.COUNT ? Number(parts.COUNT) : undefined;
+  if (
+    count !== undefined &&
+    (!Number.isInteger(count) || count < 1 || count > 1000)
+  ) {
+    // An unrepresentable COUNT must not silently become an infinite series.
+    return { recurrence: null };
+  }
+
   let monthlyDay: number | undefined;
   if (recurrence === "monthly" && parts.BYMONTHDAY) {
     const day = Number(parts.BYMONTHDAY.split(",")[0]);
@@ -405,6 +419,7 @@ function parseRRule(value: string): ParsedRule {
     recurrence,
     ...(monthlyDay ? { monthlyDay } : {}),
     ...(until ? { until } : {}),
+    ...(count !== undefined ? { count } : {}),
   };
 }
 
@@ -642,6 +657,14 @@ export function icsToTaskSeeds(text: string): IcsImportResult {
       continue;
     }
     const startMs = start.getTime();
+    // A VTODO's task date is DUE, but RFC 5545 alarms default to DTSTART when
+    // it exists. Keep both anchors: using the due instant for both put a
+    // "15 minutes before start" alert eight hours late on an all-day task.
+    const dtStartProperty = get("DTSTART");
+    const dtStart = dtStartProperty
+      ? parseIcsDate(dtStartProperty.value, dtStartProperty.params)
+      : null;
+    const alarmStartMs = dtStart ? dtStart.getTime() : startMs;
 
     const endProperty =
       block.kind === "VTODO" ? get("DUE") : get("DTEND");
@@ -690,12 +713,14 @@ export function icsToTaskSeeds(text: string): IcsImportResult {
     let recurrence = parts.recurrence;
     let monthlyDay: number | undefined;
     let repeatUntil: string | undefined;
+    let rruleCount: number | undefined;
     const rrule = get("RRULE");
     if (rrule) {
       const rule = parseRRule(rrule.value);
       if (rule.recurrence) {
         recurrence = rule.recurrence;
         monthlyDay = rule.monthlyDay;
+        rruleCount = rule.count;
         if (rule.until) repeatUntil = rule.until.toISOString();
       } else {
         // Unsupported cadence (YEARLY/HOURLY/INTERVAL>1): keep the event, drop
@@ -703,46 +728,61 @@ export function icsToTaskSeeds(text: string): IcsImportResult {
         recurrence = undefined;
       }
     }
-    if (recurrence && !repeatUntil && parts.repeatUntil) {
-      repeatUntil = parts.repeatUntil;
-    }
     if (recurrence === "monthly" && monthlyDay === undefined) {
       monthlyDay = start.getDate();
     }
+    if (recurrence && !repeatUntil && parts.repeatUntil) {
+      repeatUntil = parts.repeatUntil;
+    }
+    if (recurrence && !repeatUntil && rruleCount) {
+      // COUNT includes DTSTART. Walk the successors so a finite calendar rule
+      // stays finite here instead of spawning a new occurrence on every
+      // completion forever. An explicit UNTIL wins when both are present.
+      let cursor = start;
+      for (let i = 1; i < rruleCount; i++) {
+        const next = nextOccurrenceDate(cursor, recurrence, monthlyDay);
+        if (!next) break;
+        cursor = next;
+      }
+      repeatUntil = cursor.toISOString();
+    }
 
     let remindAt: string | undefined;
-    const alarm = block.alarms[0];
-    const trigger = alarm?.find((property) => property.name === "TRIGGER");
-    if (trigger) {
-      let remindMs: number | null = null;
+    // Only one instant can be stored, so keep the earliest usable alarm: a
+    // day-before warning is more useful than a last-minute one, and an invalid
+    // or out-of-range first VALARM must not hide a valid later one.
+    for (const alarm of block.alarms) {
+      const trigger = alarm.find((property) => property.name === "TRIGGER");
+      if (!trigger) continue;
+      let candidateMs: number | null = null;
       if ((trigger.params.VALUE || "").toUpperCase() === "DATE-TIME") {
         const absolute = parseIcsDate(trigger.value, trigger.params);
-        remindMs = absolute ? absolute.getTime() : null;
+        candidateMs = absolute ? absolute.getTime() : null;
       } else {
         const offset = parseIcsDuration(trigger.value);
         if (offset !== null) {
-          // A VTODO alarm is relative to DTSTART, but when the task has only a
-          // DUE date that is the only anchor there is. RELATED=END opts into
-          // the end of the event instead.
+          // RELATED=START (the default) uses DTSTART for a VTODO, falling back
+          // to DUE only when the task has no start. RELATED=END opts into the
+          // event's end instead.
           const relatedToEnd =
             (trigger.params.RELATED || "").toUpperCase() === "END";
-          const anchorMs =
-            relatedToEnd && end ? end.getTime() : startMs;
-          remindMs = anchorMs + offset;
+          const anchorMs = relatedToEnd && end ? end.getTime() : alarmStartMs;
+          candidateMs = anchorMs + offset;
         }
       }
+      // A malformed duration such as TRIGGER:P999999999999999999999D parses
+      // to a finite number far outside Date's range; toISOString() on it would
+      // throw and abort the entire import.
       if (
-        remindMs !== null &&
-        Number.isFinite(remindMs) &&
-        remindMs > Date.now() &&
-        remindMs <= 8.64e15
+        candidateMs === null ||
+        !Number.isFinite(candidateMs) ||
+        candidateMs <= Date.now() ||
+        candidateMs > 8.64e15
       ) {
-        // A malformed duration such as TRIGGER:P999999999999999999999D parses
-        // to a finite number that is far outside Date's range. Calling
-        // toISOString() on it throws and used to abort the entire import,
-        // discarding every valid event in the file.
-        remindAt = new Date(remindMs).toISOString();
+        continue;
       }
+      const candidate = new Date(candidateMs).toISOString();
+      if (!remindAt || candidate < remindAt) remindAt = candidate;
     }
 
     const status = (get("STATUS")?.value || "").trim().toUpperCase();

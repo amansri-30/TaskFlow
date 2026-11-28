@@ -22,6 +22,8 @@ import {
   clearFocusSessions,
   DEFAULT_FOCUS_GOAL_MINUTES,
   durationFor,
+  focusDayTotals,
+  focusGoalStreak,
   formatTimer,
   initialFocusTimer,
   loadFocusGoal,
@@ -49,13 +51,19 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
   const [hydrated, setHydrated] = useState(false);
   const [sessions, setSessions] = useState<FocusSession[]>([]);
   const [goal, setGoal] = useState(DEFAULT_FOCUS_GOAL_MINUTES);
+  // A controlled number field that clamps on every keystroke makes "100"
+  // impossible to type: "1" becomes 5, "10" becomes 10, "100" becomes 480.
+  // Keep a raw draft and commit only when the value is settled.
+  const [goalDraft, setGoalDraft] = useState(String(DEFAULT_FOCUS_GOAL_MINUTES));
   const [logOpen, setLogOpen] = useState(false);
   const finishedRef = useRef(false);
 
   useEffect(() => {
     setState(loadFocusTimer());
     setSessions(loadFocusSessions());
-    setGoal(loadFocusGoal());
+    const storedGoal = loadFocusGoal();
+    setGoal(storedGoal);
+    setGoalDraft(String(storedGoal));
     setNow(Date.now());
     setHydrated(true);
   }, []);
@@ -65,8 +73,12 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
   }, [state, hydrated]);
 
   useEffect(() => {
-    if (!state.running) return;
-    const timer = setInterval(() => setNow(Date.now()), 500);
+    // A paused timer still needs a clock: the log's "Today" bucket and the
+    // trailing-week chart must roll over at local midnight without a save.
+    const timer = setInterval(
+      () => setNow(Date.now()),
+      state.running ? 500 : 60_000
+    );
     return () => clearInterval(timer);
   }, [state.running]);
 
@@ -88,7 +100,10 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
       // the dashboard was closed: this runs on the first mount that sees them.
       setSessions(
         recordFocusSession({
-          endedAt: Date.now(),
+          // The run ended at its stored instant, which may be hours or days
+          // ago if the tab was closed. Using discovery time would credit a
+          // session that ended yesterday to today's goal and streak.
+          endedAt: state.endAt ?? Date.now(),
           taskId: state.taskId,
           minutes: Math.round(durationFor("focus") / 60_000),
         })
@@ -116,7 +131,7 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
         // The toast is enough when the browser constructor is unavailable.
       }
     }
-  }, [state.mode, state.taskId, tasks]);
+  }, [state.mode, state.taskId, state.endAt, tasks]);
 
   useEffect(() => {
     if (state.running && remaining <= 0 && !finishedRef.current) {
@@ -179,6 +194,17 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
   const selectTask = (taskId: string) =>
     setState((prev) => ({ ...prev, taskId: taskId || null }));
 
+  const commitGoal = () => {
+    const raw = goalDraft.trim();
+    const parsed = raw === "" ? NaN : Number(raw);
+    const next = Number.isFinite(parsed)
+      ? Math.min(480, Math.max(5, Math.round(parsed)))
+      : goal;
+    setGoal(next);
+    setGoalDraft(String(next));
+    saveFocusGoal(next);
+  };
+
   const selectedTask = tasks.find((t) => t.id === state.taskId);
   const taskOptions = useMemo(() => {
     const open = tasks.filter((t) => !t.completed);
@@ -189,12 +215,19 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
       : open;
   }, [tasks, selectedTask]);
   const progress = Math.min(100, Math.max(0, ((duration - remaining) / duration) * 100));
-  const todayLabel = new Date().toDateString();
+  const todayLabel = new Date(now).toDateString();
   const todaySessions = sessions.filter(
     (session) => new Date(session.endedAt).toDateString() === todayLabel
   );
   const todayMinutes = todaySessions.reduce((sum, s) => sum + s.minutes, 0);
   const goalProgress = Math.min(100, Math.round((todayMinutes / goal) * 100));
+  const week = useMemo(() => focusDayTotals(sessions, 7, now), [sessions, now]);
+  const weekMinutes = week.reduce((sum, day) => sum + day.minutes, 0);
+  const weekMax = Math.max(goal, ...week.map((day) => day.minutes), 1);
+  const goalStreak = useMemo(
+    () => focusGoalStreak(sessions, goal, now),
+    [sessions, goal, now]
+  );
   const taskSessions = state.taskId
     ? sessions.filter((session) => session.taskId === state.taskId)
     : [];
@@ -332,18 +365,59 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
                   type="number"
                   min={5}
                   max={480}
-                  value={goal}
-                  onChange={(e) => {
-                    const next = Number(e.target.value);
-                    if (!Number.isFinite(next)) return;
-                    const clamped = Math.min(480, Math.max(5, Math.round(next)));
-                    setGoal(clamped);
-                    saveFocusGoal(clamped);
+                  value={goalDraft}
+                  onChange={(e) => setGoalDraft(e.target.value)}
+                  onBlur={commitGoal}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
                   }}
                   aria-label="Daily focus goal in minutes"
                   className="w-20 rounded-md border bg-background px-2 py-1 text-right"
                 />
               </label>
+              <div className="border-t pt-2">
+                <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
+                  <span>Last 7 days</span>
+                  <span>
+                    {weekMinutes} min &middot; {goalStreak} day
+                    {goalStreak === 1 ? "" : "s"} goal streak
+                  </span>
+                </div>
+                <div
+                  className="flex h-12 items-end gap-1"
+                  role="img"
+                  aria-label={`${weekMinutes} focus minutes in the last 7 days; ${goalStreak}-day goal streak`}
+                >
+                  {week.map(({ date, minutes }) => (
+                    <div
+                      key={date.toDateString()}
+                      className="flex h-full flex-1 flex-col items-center justify-end gap-1"
+                      title={`${date.toLocaleDateString(undefined, {
+                        weekday: "short",
+                        month: "short",
+                        day: "numeric",
+                      })}: ${minutes} min`}
+                    >
+                      <div className="flex h-8 w-full items-end rounded-sm bg-muted">
+                        <div
+                          className="w-full rounded-sm bg-emerald-500/80"
+                          style={{
+                            height:
+                              minutes > 0
+                                ? `${Math.max(4, Math.round((minutes / weekMax) * 100))}%`
+                                : "0%",
+                          }}
+                        />
+                      </div>
+                      <span className="text-[9px] leading-none text-muted-foreground">
+                        {date
+                          .toLocaleDateString(undefined, { weekday: "short" })
+                          .slice(0, 1)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
               {sessions.length === 0 ? (
                 <p className="text-xs text-muted-foreground">
                   No finished focus sessions yet.

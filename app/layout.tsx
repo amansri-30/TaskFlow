@@ -19,12 +19,13 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <body className={inter.className}>
-        <ClientProvider>
-            <ThemeProvider attribute="class">
-              {children}
-              <Toaster position="top-right" />
-            </ThemeProvider>
-        </ClientProvider>
+        {/* ThemeProvider owns the pre-hydration theme script, so it must be
+            outside the Redux gate. Keeping it inside sent no script in the
+            server HTML and every dark-mode visit flashed light. */}
+        <ThemeProvider attribute="class">
+          <ClientProvider>{children}</ClientProvider>
+          <Toaster position="top-right" />
+        </ThemeProvider>
       </body>
     </html>
   );

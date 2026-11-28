@@ -269,6 +269,35 @@ type NewUndoEntry = DistributiveOmit<UndoEntry, "at">;
 const plural = (n: number, word: string) => `${n} ${word}${n > 1 ? "s" : ""}`;
 
 /**
+ * Drop rows that no longer exist from every undo entry. A permanently deleted
+ * task (or a recurrence successor removed by reopening its parent) cannot be
+ * patched again, and keeping it at the top of the LIFO stack wedges Ctrl+Z.
+ */
+function dropUndoRows(entries: UndoEntry[], gone: Set<string>): UndoEntry[] {
+  return entries
+    .map((entry) => {
+      if (entry.kind === "edit") {
+        const kept = entry.prev.filter((p) => !gone.has(p.id));
+        if (kept.length === entry.prev.length) return entry;
+        return kept.length ? { ...entry, prev: kept } : null;
+      }
+      const kept = entry.ids.filter((id) => !gone.has(id));
+      if (kept.length === entry.ids.length) return entry;
+      return kept.length
+        ? {
+            ...entry,
+            ids: kept,
+            label:
+              entry.kind === "import"
+                ? `Undo import (${plural(kept.length, "task")})`
+                : `Undo delete (${plural(kept.length, "task")})`,
+          }
+        : null;
+    })
+    .filter((entry): entry is UndoEntry => entry !== null);
+}
+
+/**
  * Radix portals mark every open overlay with `data-state="open"`. Select
  * listboxes are overlays too: omitting `listbox` let j/k, `a`, `?` and undo
  * fire while the user was keyboard-navigating a dropdown.
@@ -669,6 +698,9 @@ const [undoStack, setUndoStack] = useState<UndoEntry[]>(loadUndoStack);
       setSelectedIds((prev) =>
         new Set(Array.from(prev).filter((id) => !removedIds.has(id)))
       );
+      // Same prune as the single-row reopen: a batch action on the successor
+      // leaves an undo entry that can no longer be replayed once it is gone.
+      forgetUndoFor(Array.from(removedIds));
     }
     const reopened = target.filter((_, i) => results[i].status === "fulfilled");
     if (failed.length > 0) {
@@ -1308,7 +1340,13 @@ const [undoStack, setUndoStack] = useState<UndoEntry[]>(loadUndoStack);
         setShortcutsOpen(true);
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+      // Shift+Z is redo everywhere else; there is no redo stack here, so
+      // treating it as another undo would silently discard a second action.
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "z"
+      ) {
         // Never steal the browser's own text undo, and never fire from inside
         // an overlay: the search box, the subtask field and the palette input
         // all rely on Cmd+Z, and a Radix dialog/dropdown owns the keyboard
@@ -2299,6 +2337,9 @@ const trashedFiltered = trashView ? trashed.filter((t) => matchesSearch(t)) : []
         setSelectedIds((prev) =>
           new Set(Array.from(prev).filter((id) => !removed.has(id)))
         );
+        // The deleted occurrence may have its own undo entry from an earlier
+        // batch action. Replaying it would PATCH a task the server just removed.
+        forgetUndoFor(removedNextTaskIds);
       }
       // A single checkbox click is undoable for the same reason the batch
       // Complete/Reopen buttons are: a mis-click on a repeating task both
@@ -2451,9 +2492,24 @@ const trashedFiltered = trashView ? trashed.filter((t) => matchesSearch(t)) : []
  *
  * Only monthly tasks carry an anchor, and a cleared date has no anchor to set.
  */
-function deferAnchor(task: Task, dueIso: string | null) {
+function deferAnchor(
+  task: Task,
+  dueIso: string | null,
+  preferredDay?: number | null
+) {
   if (!dueIso || task.recurrence !== "monthly") return {};
-  const day = new Date(dueIso).getDate();
+  // A forward move lands on the day the user picked, so derive it from the
+  // instant. A replay must instead restore the *stored* anchor: a Jan 31 task
+  // currently shown as Feb 28 has monthlyDay 31, and deriving 28 from the
+  // displayed date permanently drifted the series to the 28th.
+  const storedDay =
+    typeof preferredDay === "number" &&
+    Number.isInteger(preferredDay) &&
+    preferredDay >= 1 &&
+    preferredDay <= 31
+      ? preferredDay
+      : null;
+  const day = storedDay ?? new Date(dueIso).getDate();
   return Number.isInteger(day) ? { monthlyDay: day } : {};
 }
 
@@ -2602,10 +2658,9 @@ function deferAnchor(task: Task, dueIso: string | null) {
     applyMovedTasks(moved);
     // Each row replays its OWN previous date — a shared date would collapse a
     // mixed-date selection onto one day. `deferTo: null` restores "no due
-    // date". The anchor travels with it, because the server re-derives
-    // `monthlyDay` from whatever date it is handed: replaying the instant
-    // alone would leave the row's day-of-month disagreeing with its displayed
-    // date, and the next occurrence would still spawn on the wrong day.
+    // date". A monthly row also replays its stored `monthlyDay`, not the day
+    // read off the clamped date currently on screen: restoring Feb 28 with
+    // anchor 28 would make the next occurrence March 28 instead of March 31.
     // Rows the server rejected are excluded: they never changed, so replaying
     // them would only risk overwriting a concurrent edit.
     const undoable = target
@@ -2622,7 +2677,7 @@ function deferAnchor(task: Task, dueIso: string | null) {
             id: t.id,
             patch: {
               deferTo: was,
-              ...deferAnchor(t, was),
+              ...deferAnchor(t, was, before?.monthlyDay),
               // The forward move can drop a reminder that would have landed in
               // the past. Replaying the old date alone re-derives the reminder
               // from the post-move value, so a dropped reminder stayed gone;
@@ -2810,13 +2865,28 @@ function deferAnchor(task: Task, dueIso: string | null) {
       // background refresh (reminder scan, focus, bell event) would otherwise
       // silently wipe a trash selection. Ids a handler intentionally removed
       // are pruned by that handler, not here.
+      const live = new Set<string>([
+        ...freshTasks.map((t: Task) => t.id),
+        ...freshTrashed.map((t: Task) => t.id),
+      ]);
       setSelectedIds((prev) => {
         if (prev.size === 0) return prev;
-        const live = new Set<string>([
-          ...freshTasks.map((t: Task) => t.id),
-          ...freshTrashed.map((t: Task) => t.id),
-        ]);
         return new Set(Array.from(prev).filter((id) => live.has(id)));
+      });
+      // Server-side compensations (reopening a recurring task deletes its
+      // successor, permanent deletes take the pending tail) can remove rows a
+      // handler never saw. The selection was already pruned here; history must
+      // follow the same server truth or Ctrl+Z keeps offering a 404.
+      setUndoStack((prev) => {
+        const referenced = new Set<string>();
+        for (const entry of prev) {
+          if (entry.kind === "edit") entry.prev.forEach((p) => referenced.add(p.id));
+          else entry.ids.forEach((id) => referenced.add(id));
+        }
+        const gone = new Set(
+          Array.from(referenced).filter((id) => !live.has(id))
+        );
+        return gone.size ? dropUndoRows(prev, gone) : prev;
       });
     } catch {
       // ignore — next explicit refresh will surface errors
@@ -2910,30 +2980,25 @@ function deferAnchor(task: Task, dueIso: string | null) {
    */
   const forgetUndoFor = (ids: string[], keepEdits = false) => {
     const gone = new Set(ids);
+    if (!keepEdits) {
+      setUndoStack((prev) => dropUndoRows(prev, gone));
+      return;
+    }
+    // Restoring a trashed row inverts only its delete entry. Field edits and
+    // import entries remain replayable now that the row is live again.
     setUndoStack((prev) =>
       prev
         .map((entry) => {
-          if (entry.kind === "import" && keepEdits) return entry;
-          if (entry.kind === "delete" || entry.kind === "import") {
-            const kept = entry.ids.filter((id) => !gone.has(id));
-            if (kept.length === entry.ids.length) return entry;
-            return kept.length
-              ? {
-                  ...entry,
-                  ids: kept,
-                  label:
-                    entry.kind === "import"
-                      ? `Undo import (${plural(kept.length, "task")})`
-                      : `Undo delete (${plural(kept.length, "task")})`,
-                }
-              : null;
-          }
-          if (keepEdits) return entry;
-          // An edit entry can no longer restore a field on a task that is gone
-          // for good, so drop those rows too (and the entry once it is empty).
-          const keptPrev = entry.prev.filter((p) => !gone.has(p.id));
-          if (keptPrev.length === entry.prev.length) return entry;
-          return keptPrev.length ? { ...entry, prev: keptPrev } : null;
+          if (entry.kind !== "delete") return entry;
+          const kept = entry.ids.filter((id) => !gone.has(id));
+          if (kept.length === entry.ids.length) return entry;
+          return kept.length
+            ? {
+                ...entry,
+                ids: kept,
+                label: `Undo delete (${plural(kept.length, "task")})`,
+              }
+            : null;
         })
         .filter((entry): entry is UndoEntry => entry !== null)
     );
@@ -3039,35 +3104,44 @@ function deferAnchor(task: Task, dueIso: string | null) {
             .filter((i) => i >= 0)
         );
         setUndoStack((prev) => {
-          const idx = prev.indexOf(entry);
+          // Same identity-first lookup as the full-success path. `at` alone is
+          // ambiguous when two entries land in one millisecond.
+          const found = prev.indexOf(entry);
+          const idx =
+            found !== -1 ? found : prev.findIndex((e) => e.at === consumedAt);
           if (idx === -1) return prev;
+          const failedRows =
+            entry.kind === "edit"
+              ? entry.prev.filter((_, i) => failed.has(i))
+              : [];
+          const failedIds =
+            entry.kind === "delete" || entry.kind === "import"
+              ? entry.ids.filter((_, i) => failed.has(i))
+              : [];
           const remaining: UndoEntry | null =
             entry.kind === "edit"
-              ? entry.prev.filter((_, i) => failed.has(i)).length
-                ? {
-                    ...entry,
-                    prev: entry.prev.filter((_, i) => failed.has(i)),
-                  }
+              ? failedRows.length
+                ? { ...entry, prev: failedRows }
                 : null
-              : entry.ids.filter((_, i) => failed.has(i)).length
+              : failedIds.length
               ? {
                   ...entry,
-                  ids: entry.ids.filter((_, i) => failed.has(i)),
+                  ids: failedIds,
                   label:
                     entry.kind === "import"
-                      ? `Undo import (${plural(
-                          entry.ids.filter((_, i) => failed.has(i)).length,
-                          "task"
-                        )})`
-                      : `Undo delete (${plural(
-                          entry.ids.filter((_, i) => failed.has(i)).length,
-                          "task"
-                        )})`,
+                      ? `Undo import (${plural(failedIds.length, "task")})`
+                      : `Undo delete (${plural(failedIds.length, "task")})`,
                 }
               : null;
-          const next = prev.slice();
-          if (remaining) next[idx] = remaining;
-          else next.splice(idx, 1);
+          // A history replay discards everything recorded after the chosen
+          // entry, on partial failure too. Leaving those newer entries intact
+          // made the next Ctrl+Z re-apply the action the user had just
+          // discarded; only a plain undo keeps entries added mid-flight. The
+          // failed subset stays retryable at the top of the shortened history.
+          const next = index === undefined ? prev.slice() : prev.slice(0, idx);
+          if (!remaining) return next;
+          if (index === undefined) next[idx] = remaining;
+          else next.push(remaining);
           return next;
         });
       }

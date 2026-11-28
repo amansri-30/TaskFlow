@@ -1,6 +1,7 @@
 import type { Subtask, Task } from "@/types";
 import { differenceInCalendarDays, startOfDay } from "date-fns";
 
+import { dueDateOf } from "./dueGroups";
 import { isRecurrence, type Recurrence } from "./recurrence";
 import { normalizeTags } from "./tags";
 
@@ -136,16 +137,22 @@ export function deleteTaskTemplate(id: string): TaskTemplate[] {
 
 function calendarOffset(value: string | null | undefined, now: Date): number | null {
   if (!value) return null;
-  const date = new Date(value);
-  if (isNaN(date.getTime())) return null;
+  // Date-only values mean a local calendar day everywhere else in the app;
+  // raw `new Date("2026-11-28")` shifts a day in the Americas and then the
+  // template's hour is read off that wrong instant.
+  const date = dueDateOf({ scheduledAt: value });
+  if (!date) return null;
   return differenceInCalendarDays(startOfDay(date), startOfDay(now));
 }
 
 /** Snapshot a task for reuse. Dates become offsets; completion is dropped. */
 export function templateFromTask(task: Task, name: string): TaskTemplate {
   const now = new Date();
-  const due = task.scheduledAt ? new Date(task.scheduledAt) : null;
-  const dueValid = due && !isNaN(due.getTime());
+  const due = dueDateOf(task);
+  // A date-only task has no clock of its own. Use the same 09:00 default as
+  // quick capture and inline add instead of midnight, which is already overdue
+  // for today and would also drop a lead-time reminder.
+  const dueIsDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(task.scheduledAt || "");
   const remind = task.remindAt ? new Date(task.remindAt) : null;
   const remindOffset = remind && !isNaN(remind.getTime())
     ? Math.round((remind.getTime() - now.getTime()) / 60_000)
@@ -165,13 +172,13 @@ export function templateFromTask(task: Task, name: string): TaskTemplate {
     recurrence,
     monthlyDay:
       recurrence === "monthly"
-        ? Math.min(31, Math.max(1, task.monthlyDay ?? (dueValid ? due!.getDate() : 1)))
+        ? Math.min(31, Math.max(1, task.monthlyDay ?? (due ? due.getDate() : 1)))
         : null,
-    dueOffsetDays: dueValid
+    dueOffsetDays: due
       ? Math.max(0, calendarOffset(task.scheduledAt, now) ?? 0)
       : null,
-    dueHour: dueValid ? due!.getHours() : null,
-    dueMinute: dueValid ? due!.getMinutes() : null,
+    dueHour: due ? (dueIsDateOnly ? 9 : due.getHours()) : null,
+    dueMinute: due ? (dueIsDateOnly ? 0 : due.getMinutes()) : null,
     remindOffsetMinutes: remindOffset > 0 ? remindOffset : null,
     repeatUntilOffsetDays:
       recurrence !== "none" && task.repeatUntil

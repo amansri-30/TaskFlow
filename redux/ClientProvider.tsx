@@ -18,7 +18,25 @@ export default function ClientProvider({
   const persistor = useMemo(() => persistStore(store), []);
   return (
     <Provider store={store}>
-      <PersistGate persistor={persistor}>{children}</PersistGate>
+      {/* PersistGate's default loading value is null, so the whole app was a
+          blank rectangle until localStorage rehydration finished (forever when
+          JavaScript was disabled). A visible, themed fallback keeps first paint
+          honest without rendering stateful pages against a half-rehydrated
+          store. */}
+      <PersistGate
+        persistor={persistor}
+        loading={
+          <div
+            className="flex min-h-screen items-center justify-center text-sm text-gray-500"
+            role="status"
+            aria-live="polite"
+          >
+            Loading TaskFlow…
+          </div>
+        }
+      >
+        {children}
+      </PersistGate>
     </Provider>
   );
 }

@@ -14,13 +14,6 @@ const resetPassword = catchAsyncError(
     if (req.method !== "POST")
       return handleRes(res, 405, false, "Only POST requests are allowed");
 
-    // A 256-bit token is not guessable, but each attempt still costs a Mongo
-    // conditional update plus a bcrypt hash. Cap the source so the endpoint
-    // cannot be used as a compute/DB amplifier.
-    if (!rateLimit(`reset:${clientKey(req)}`, 10, 10 * 60_000)) {
-      return handleRes(res, 429, false, "Too many attempts. Please try again later");
-    }
-
     const { token, password } = req.body || {};
     if (!token || typeof token !== "string" || !password) {
       return handleRes(res, 400, false, "Reset token and new password are required");
@@ -28,6 +21,15 @@ const resetPassword = catchAsyncError(
     // Shared with /api/auth/register so the two entry points cannot drift.
     const policyError = passwordPolicyError(password);
     if (policyError) return handleRes(res, 400, false, policyError);
+
+    // A 256-bit token is not guessable, but each attempt still costs a Mongo
+    // conditional update plus a bcrypt hash. Cap the source so the endpoint
+    // cannot be used as a compute/DB amplifier. Only a well-formed request with
+    // an acceptable password gets here: ten typos or empty bodies must never
+    // block the real reset that follows.
+    if (!rateLimit(`reset:${clientKey(req)}`, 10, 10 * 60_000)) {
+      return handleRes(res, 429, false, "Too many attempts. Please try again later");
+    }
 
     await connectDB();
 

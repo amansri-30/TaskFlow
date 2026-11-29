@@ -31,7 +31,8 @@ export type TaskTemplate = {
   dueOffsetDays: number | null;
   dueHour: number | null;
   dueMinute: number | null;
-  remindOffsetMinutes: number | null;
+  /** Minutes BEFORE the resolved due instant, not an offset from now. */
+  remindLeadMinutes: number | null;
   repeatUntilOffsetDays: number | null;
   subtaskTexts: string[];
 };
@@ -77,9 +78,13 @@ function normalizeTemplate(raw: unknown): TaskTemplate | null {
     dueOffsetDays,
     dueHour: asIntOrNull(t.dueHour),
     dueMinute: asIntOrNull(t.dueMinute),
-    remindOffsetMinutes:
-      (asIntOrNull(t.remindOffsetMinutes) ?? 0) > 0
-        ? asIntOrNull(t.remindOffsetMinutes)
+    // Old templates stored an absolute "minutes from now" offset. Reading that
+    // as a lead time would put the reminder at an arbitrary distance from the
+    // new due date, so it is deliberately dropped; re-saving the template
+    // records the correct lead. New templates store `remindLeadMinutes`.
+    remindLeadMinutes:
+      (asIntOrNull(t.remindLeadMinutes) ?? 0) > 0
+        ? Math.min(10080, asIntOrNull(t.remindLeadMinutes)!)
         : null,
     repeatUntilOffsetDays:
       (asIntOrNull(t.repeatUntilOffsetDays) ?? 0) >= 0
@@ -153,10 +158,22 @@ export function templateFromTask(task: Task, name: string): TaskTemplate {
   // quick capture and inline add instead of midnight, which is already overdue
   // for today and would also drop a lead-time reminder.
   const dueIsDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(task.scheduledAt || "");
+  const dueOffsetDays = due
+    ? Math.max(0, calendarOffset(task.scheduledAt, now) ?? 0)
+    : null;
+  const dueHour = due ? (dueIsDateOnly ? 9 : due.getHours()) : null;
+  const dueMinute = due ? (dueIsDateOnly ? 0 : due.getMinutes()) : null;
+
+  // The reminder is part of the task's routine, so store its distance from the
+  // DUE instant, not its distance from the moment the template was saved. The
+  // old absolute offset made a 15-minute-before reminder fire hours after the
+  // new due date whenever the template was reused at a different time of day.
+  const resolvedDue = atOffset(dueOffsetDays, dueHour, dueMinute, now);
   const remind = task.remindAt ? new Date(task.remindAt) : null;
-  const remindOffset = remind && !isNaN(remind.getTime())
-    ? Math.round((remind.getTime() - now.getTime()) / 60_000)
-    : 0;
+  const leadMinutes =
+    resolvedDue && remind && !isNaN(remind.getTime())
+      ? Math.round((resolvedDue.getTime() - remind.getTime()) / 60_000)
+      : null;
   const recurrence: Recurrence =
     task.recurrence && isRecurrence(task.recurrence) ? task.recurrence : "none";
 
@@ -174,12 +191,13 @@ export function templateFromTask(task: Task, name: string): TaskTemplate {
       recurrence === "monthly"
         ? Math.min(31, Math.max(1, task.monthlyDay ?? (due ? due.getDate() : 1)))
         : null,
-    dueOffsetDays: due
-      ? Math.max(0, calendarOffset(task.scheduledAt, now) ?? 0)
-      : null,
-    dueHour: due ? (dueIsDateOnly ? 9 : due.getHours()) : null,
-    dueMinute: due ? (dueIsDateOnly ? 0 : due.getMinutes()) : null,
-    remindOffsetMinutes: remindOffset > 0 ? remindOffset : null,
+    dueOffsetDays,
+    dueHour,
+    dueMinute,
+    remindLeadMinutes:
+      leadMinutes !== null && leadMinutes > 0 && leadMinutes <= 10080
+        ? leadMinutes
+        : null,
     repeatUntilOffsetDays:
       recurrence !== "none" && task.repeatUntil
         ? calendarOffset(task.repeatUntil, now)
@@ -191,9 +209,14 @@ export function templateFromTask(task: Task, name: string): TaskTemplate {
   };
 }
 
-function atOffset(days: number | null, hour: number | null, minute: number | null): Date | null {
+function atOffset(
+  days: number | null,
+  hour: number | null,
+  minute: number | null,
+  now: Date = new Date()
+): Date | null {
   if (days === null) return null;
-  const date = startOfDay(new Date());
+  const date = startOfDay(now);
   date.setDate(date.getDate() + days);
   date.setHours(hour ?? 9, minute ?? 0, 0, 0);
   return date;
@@ -224,10 +247,15 @@ export function createPayloadFromTemplate(
   if (template.recurrence !== "none" && until) {
     payload.repeatUntil = until.toISOString();
   }
-  if (template.remindOffsetMinutes && template.remindOffsetMinutes > 0) {
-    payload.remindAt = new Date(
-      Date.now() + template.remindOffsetMinutes * 60_000
-    ).toISOString();
+  if (due && template.remindLeadMinutes && template.remindLeadMinutes > 0) {
+    // Move the reminder with the due date: "15 minutes before" stays 15
+    // minutes before no matter what time of day the template is used again.
+    const remind = new Date(
+      due.getTime() - template.remindLeadMinutes * 60_000
+    );
+    // A replay whose reminder already elapsed would be rejected by the create
+    // endpoint (and would fire immediately if it were accepted), so drop it.
+    if (remind.getTime() > Date.now()) payload.remindAt = remind.toISOString();
   }
   return payload;
 }

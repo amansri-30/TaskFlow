@@ -21,14 +21,6 @@ const forgotPassword = catchAsyncError(
     if (req.method !== "POST")
       return handleRes(res, 405, false, "Only POST requests are allowed");
 
-    // Every call costs a DB read, and in token-exposing demo mode a write that
-    // mints a live reset token. The neutral response intentionally cannot
-    // distinguish addresses, so without this an attacker could spray the whole
-    // user table from one host.
-    if (!rateLimit(`forgot:${clientKey(req)}`, 5, 10 * 60_000)) {
-      return handleRes(res, 429, false, "Too many requests. Please try again later");
-    }
-
     const { email } = req.body || {};
     if (!email || typeof email !== "string" || !email.trim()) {
       return handleRes(res, 400, false, "Email is required");
@@ -52,6 +44,15 @@ const forgotPassword = catchAsyncError(
         false,
         "Password reset is not available on this deployment"
       );
+    }
+
+    // Every remaining call costs a DB read and a write that mints a live reset
+    // token. The neutral response intentionally cannot distinguish addresses,
+    // so without this an attacker could spray the whole user table from one
+    // host. Validate first: a malformed body performs no lookup, so it must not
+    // spend the allowance a real reset request needs.
+    if (!rateLimit(`forgot:${clientKey(req)}`, 5, 10 * 60_000)) {
+      return handleRes(res, 429, false, "Too many requests. Please try again later");
     }
 
     await connectDB();

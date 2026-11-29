@@ -249,7 +249,10 @@ function parseSubtaskDetails(raw: string): { text: string; completed: boolean }[
 
   return parts
     .map((value) => {
-      const text = value.replace(/\\([\\|])/g, "$1").trim();
+      // The scan above already collapsed the exporter's `\\` / `\|` escapes.
+      // Doing it again here ate a second backslash from every escaped pair, so
+      // `C:\\share\\file` came back as `C:\share\file` on each round trip.
+      const text = value.trim();
       const match = /^\s*\[([ xX])\]\s*(.*)$/.exec(text);
       if (match) {
         return { completed: match[1].toLowerCase() === "x", text: match[2].trim() };

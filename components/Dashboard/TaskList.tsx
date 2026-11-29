@@ -2430,6 +2430,10 @@ const trashedFiltered = trashView ? trashed.filter((t) => matchesSearch(t)) : []
               : t
           )
         );
+        // A snoozed parent takes its whole pending tail with it. Without this,
+        // a grandchild left behind on the old date looked like a duplicate
+        // upcoming occurrence until the next refetch.
+        applyMovedTasks((response.data?.movedTasks as Task[]) || []);
         const rawDate = updated.scheduledAt;
         const next = rawDate ? new Date(rawDate) : new Date(NaN);
         toast.success(
@@ -2611,6 +2615,10 @@ function deferAnchor(
     const applied = new Map<string, Partial<Task>>();
     const failedIds = new Set<string>();
     const moved: Task[] = [];
+    // Keep each response's side effects with the parent that produced them.
+    // An undo of one selected row may then restore that row's children without
+    // trying to apply a sibling's chain (which the server would reject).
+    const movedByParent = new Map<string, Task[]>();
     let missingPayload = false;
     results.forEach((r, i) => {
       const id = target[i].task.id;
@@ -2623,6 +2631,9 @@ function deferAnchor(
       else missingPayload = true;
       const sideEffects = (r.value?.data?.movedTasks as Task[]) || [];
       moved.push(...sideEffects);
+      if (sideEffects.length) {
+        movedByParent.set(id, [...(movedByParent.get(id) || []), ...sideEffects]);
+      }
     });
     setTasks((prev) =>
       prev.map((t) => {
@@ -2673,6 +2684,26 @@ function deferAnchor(
         prev: undoable.map((t) => {
           const before = previous.get(t.id);
           const was = before?.scheduledAt ?? null;
+          // Children moved as a side effect were not in the selection, so they
+          // have no row of their own in this undo. Carry their pre-move date
+          // and reminder with the parent; otherwise the parent's replay moved
+          // them back but silently dropped a reminder the forward move had
+          // cleared for landing in the past.
+          const restoredChildren = Array.from(
+            new Map(
+              (movedByParent.get(t.id) || [])
+                .filter((child) => child.id !== t.id && previous.has(child.id))
+                .map((child) => [child.id, child] as const)
+            ).values()
+          ).map((child) => {
+            const childBefore = previous.get(child.id)!;
+            return {
+              id: child.id,
+              scheduledAt: childBefore.scheduledAt ?? null,
+              monthlyDay: childBefore.monthlyDay ?? null,
+              remindAt: childBefore.remindAt ?? null,
+            };
+          });
           return {
             id: t.id,
             patch: {
@@ -2684,6 +2715,9 @@ function deferAnchor(
               // sending the recorded instant lets the server restore it (or
               // clear it once that instant is itself stale).
               ...(before?.remindAt ? { remindAt: before.remindAt } : {}),
+              ...(restoredChildren.length
+                ? { restoreMoved: restoredChildren }
+                : {}),
             },
           };
         }),
@@ -3212,6 +3246,31 @@ function deferAnchor(
     return out;
   };
 
+  // A JSON backup can carry a bare `YYYY-MM-DD` from the CSV/Markdown paths.
+  // `new Date("2026-12-01")` is UTC midnight, which is the previous evening in
+  // the Americas, so parse that shape on the local calendar just like
+  // `dueDateOf` and the CSV importer do. `endOfDay` keeps a repeat-until day
+  // inclusive.
+  const parseImportedDate = (raw: unknown, endOfDay = false): Date | null => {
+    if (typeof raw !== "string" && typeof raw !== "number") return null;
+    const value = String(raw);
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (dateOnly) {
+      const date = new Date(
+        Number(dateOnly[1]),
+        Number(dateOnly[2]) - 1,
+        Number(dateOnly[3]),
+        endOfDay ? 23 : 0,
+        endOfDay ? 59 : 0,
+        endOfDay ? 59 : 0,
+        endOfDay ? 999 : 0
+      );
+      return isNaN(date.getTime()) ? null : date;
+    }
+    const date = new Date(value);
+    return isNaN(date.getTime()) ? null : date;
+  };
+
   const normalizeImportedTask = (item: any): ImportPayload | null => {
     if (!item || typeof item !== "object") return null;
     const title =
@@ -3223,8 +3282,8 @@ function deferAnchor(
     const rawDate = item.scheduledAt ?? item.date ?? null;
     let dueDate: string | null = null;
     if (rawDate) {
-      const d = new Date(rawDate);
-      if (!isNaN(d.getTime())) dueDate = d.toISOString();
+      const d = parseImportedDate(rawDate);
+      if (d) dueDate = d.toISOString();
     }
     const list =
       typeof item.list === "string" && item.list.trim()
@@ -3255,17 +3314,16 @@ function deferAnchor(
     // actually repeats; an invalid date is dropped rather than aborting the row.
     let repeatUntil: string | null = null;
     if (recurrence !== "none" && item.repeatUntil) {
-      const d = new Date(item.repeatUntil);
-      if (!isNaN(d.getTime())) repeatUntil = d.toISOString();
+      const d = parseImportedDate(item.repeatUntil, true);
+      if (d) repeatUntil = d.toISOString();
     }
     // Preserve lifecycle fields on a reimport so a backup round-trip doesn't
     // resurrect completed/pinned work as brand-new open tasks.
     let completedAt: string | null = null;
     if (item.completed === true) {
       const rawCompletedAt = item.completedAt ?? null;
-      if (rawCompletedAt && !isNaN(new Date(rawCompletedAt).getTime())) {
-        completedAt = new Date(rawCompletedAt).toISOString();
-      }
+      const d = parseImportedDate(rawCompletedAt);
+      if (d) completedAt = d.toISOString();
     }
     const subtasks = normalizeImportedSubtasks(item.subtasks);
     // A backup taken from the Trash view must land back in the Trash, not as a
@@ -3274,9 +3332,8 @@ function deferAnchor(
     let importedTrashedAt: string | null = null;
     if (item.trashed === true) {
       const rawTrashedAt = item.trashedAt;
-      if (rawTrashedAt && !isNaN(new Date(rawTrashedAt).getTime())) {
-        importedTrashedAt = new Date(rawTrashedAt).toISOString();
-      }
+      const d = parseImportedDate(rawTrashedAt);
+      if (d) importedTrashedAt = d.toISOString();
     }
     // A reminder is an absolute instant, so it round-trips as-is. Trashed
     // tasks don't need one — the notification scan skips them anyway. Only a
@@ -3285,8 +3342,8 @@ function deferAnchor(
     // taken after a reminder fired would otherwise be silently dropped.
     let remindAt: string | null = null;
     if (item.remindAt && item.trashed !== true) {
-      const d = new Date(item.remindAt);
-      if (!isNaN(d.getTime()) && d.getTime() > Date.now()) {
+      const d = parseImportedDate(item.remindAt);
+      if (d && d.getTime() > Date.now()) {
         remindAt = d.toISOString();
       }
     }

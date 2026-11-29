@@ -5,6 +5,8 @@
  */
 
 export type FocusMode = "focus" | "break";
+/** Session lengths in milliseconds, chosen by the user and kept on refresh. */
+export type FocusDurations = { focus: number; break: number };
 export type FocusTimerState = {
   mode: FocusMode;
   taskId: string | null;
@@ -13,15 +15,46 @@ export type FocusTimerState = {
   endAt: number | null;
   /** Time left when paused, or 0 once a run has finished. */
   remainingMs: number;
+  durations: FocusDurations;
 };
 
 export const FOCUS_DURATION_MS = 25 * 60_000;
 export const BREAK_DURATION_MS = 5 * 60_000;
+export const DEFAULT_FOCUS_DURATIONS: FocusDurations = {
+  focus: FOCUS_DURATION_MS,
+  break: BREAK_DURATION_MS,
+};
+export const FOCUS_MINUTE_OPTIONS = [10, 15, 25, 45, 60, 90] as const;
+export const BREAK_MINUTE_OPTIONS = [5, 10, 15, 20] as const;
 
 const STORAGE_KEY = "taskflow:focus-timer";
 
-export function durationFor(mode: FocusMode): number {
-  return mode === "focus" ? FOCUS_DURATION_MS : BREAK_DURATION_MS;
+export function durationFor(
+  mode: FocusMode,
+  durations: FocusDurations = DEFAULT_FOCUS_DURATIONS
+): number {
+  return mode === "focus" ? durations.focus : durations.break;
+}
+
+/** Reject corrupt or out-of-range stored lengths without losing the timer. */
+export function normalizeFocusDurations(raw: unknown): FocusDurations {
+  const source = raw && typeof raw === "object" ? (raw as Partial<FocusDurations>) : {};
+  const clampMinutes = (
+    value: unknown,
+    fallback: number,
+    min: number,
+    max: number
+  ) =>
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.min(
+          max * 60_000,
+          Math.max(min * 60_000, Math.round(value))
+        )
+      : fallback;
+  return {
+    focus: clampMinutes(source.focus, FOCUS_DURATION_MS, 5, 120),
+    break: clampMinutes(source.break, BREAK_DURATION_MS, 1, 60),
+  };
 }
 
 export function initialFocusTimer(): FocusTimerState {
@@ -31,6 +64,7 @@ export function initialFocusTimer(): FocusTimerState {
     running: false,
     endAt: null,
     remainingMs: FOCUS_DURATION_MS,
+    durations: { ...DEFAULT_FOCUS_DURATIONS },
   };
 }
 
@@ -48,7 +82,10 @@ export function loadFocusTimer(): FocusTimerState {
     const parsed = JSON.parse(raw) as Partial<FocusTimerState> | null;
     if (!parsed || typeof parsed !== "object") return initialFocusTimer();
     const mode: FocusMode = parsed.mode === "break" ? "break" : "focus";
-    const duration = durationFor(mode);
+    const durations = normalizeFocusDurations(
+      (parsed as Partial<FocusTimerState>).durations
+    );
+    const duration = durationFor(mode, durations);
     return {
       mode,
       taskId: typeof parsed.taskId === "string" ? parsed.taskId : null,
@@ -60,6 +97,7 @@ export function loadFocusTimer(): FocusTimerState {
           ? parsed.endAt
           : null,
       remainingMs: clamp(parsed.remainingMs, duration),
+      durations,
     };
   } catch {
     // A corrupt or unavailable store must not break the dashboard.

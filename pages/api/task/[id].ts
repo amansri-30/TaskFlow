@@ -58,7 +58,7 @@ const mapTask = (t: any) => ({
  * but not returned: they are already out of the user's working list, and a
  * permanent delete must not silently destroy rows sitting in Trash.
  */
-const pendingDescendantIds = async (task: any): Promise<any[]> => {
+const descendantRows = async (task: any): Promise<any[]> => {
   const [result] = await Task.aggregate([
     { $match: { _id: task._id } },
     {
@@ -72,13 +72,21 @@ const pendingDescendantIds = async (task: any): Promise<any[]> => {
         restrictSearchWithMatch: { user: task.user },
       },
     },
-    { $project: { descendants: { _id: 1, completed: 1, trashed: 1 } } },
+    // Completion needs the dates too, so it can avoid spawning an occurrence
+    // that a pending grandchild already occupies.
+    {
+      $project: {
+        descendants: { _id: 1, completed: 1, trashed: 1, scheduledAt: 1 },
+      },
+    },
   ]);
-  const rows = ((result && result.descendants) || []) as any[];
-  return rows
+  return ((result && result.descendants) || []) as any[];
+};
+
+const pendingDescendantIds = async (task: any): Promise<any[]> =>
+  (await descendantRows(task))
     .filter((row) => !row.completed && !row.trashed)
     .map((row) => row._id);
-};
 
 const setMonthlyDay = (task: any, dateValue: unknown, clientDay?: unknown) => {
   if (task.recurrence !== "monthly") {
@@ -266,7 +274,7 @@ const taskHandler = catchAsyncError(async (req: NextApiRequest, res: NextApiResp
     }
 
     case "PATCH": {
-      const { completed, restore, pinned, priority, list, tags, snooze, reminderFired, deferTo, scannedRemindAt, monthlyDay, remindAt } = req.body || {};
+      const { completed, restore, pinned, priority, list, tags, snooze, reminderFired, deferTo, scannedRemindAt, monthlyDay, remindAt, restoreMoved } = req.body || {};
 
       if (restore === true) {
         task.trashed = false;
@@ -356,16 +364,41 @@ const taskHandler = catchAsyncError(async (req: NextApiRequest, res: NextApiResp
         // an ~8-day gap that the recurrence lead-time logic then propagated to
         // every future occurrence. moveDueDate reads the OLD date, so the
         // assignment must happen inside it, not before.
+        //
+        // Defer moves the whole pending tail; snooze used to move only the row
+        // the user pressed. With A -> B(done) -> C(pending), snoozing A left C
+        // on the old date, so the same series had two different upcoming dates.
+        const pendingIds = await pendingDescendantIds(task);
+        const pending = pendingIds.length
+          ? await Task.find({
+              user: task.user,
+              _id: { $in: pendingIds },
+              completed: false,
+              trashed: { $ne: true },
+            })
+          : [];
+        const movedTasks: any[] = [];
+
         moveDueDate(task, nextDue);
         // A clamped occurrence is NOT a new anchor: Feb 28 for a Jan 31 series
         // still means "the 31st", and re-anchoring on it made every later
         // occurrence drift to the 28th permanently. Keep the stored anchor;
         // only legacy rows without one fall back to the pre-snooze due date.
         setMonthlyDay(task, scheduled, task.monthlyDay ?? undefined);
+        for (const child of pending) {
+          const childDue = child.scheduledAt instanceof Date ? child.scheduledAt : null;
+          setMonthlyDay(child, childDue, task.monthlyDay ?? child.monthlyDay ?? undefined);
+          moveDueDate(child, nextDue);
+          child.repeatUntil = task.repeatUntil || null;
+          child.updatedAt = new Date();
+          await child.save();
+          movedTasks.push(mapTask(child));
+        }
         task.updatedAt = new Date();
         await task.save();
         return handleRes(res, 200, true, "Task snoozed until the next occurrence", {
           task: mapTask(task),
+          movedTasks,
         });
       }
 
@@ -412,6 +445,70 @@ const taskHandler = catchAsyncError(async (req: NextApiRequest, res: NextApiResp
               trashed: { $ne: true },
             })
           : [];
+        // A batch undo also has to restore reminders the forward move dropped
+        // from *children* it moved as a side effect. Those rows were not in the
+        // selection, so they have no separate PATCH of their own. The recorded
+        // values travel with the parent's undo and are validated here, before
+        // any row is touched, so a bad replay cannot half-restore the chain.
+        type RestoreRow = {
+          id: string;
+          task: any;
+          due: Date | null;
+          monthlyDay: number | null | undefined;
+          remindAt: Date | null;
+        };
+        const restoreRows: RestoreRow[] = [];
+        if (restoreMoved !== undefined && !Array.isArray(restoreMoved)) {
+          return handleRes(res, 400, false, "Invalid moved-task restore data");
+        }
+        if (Array.isArray(restoreMoved)) {
+          const pendingById = new Map(
+            pending.map((child: any) => [child._id.toString(), child])
+          );
+          const seenRestoreIds = new Set<string>();
+          for (const row of restoreMoved as any[]) {
+            // The child may have been completed, trashed or deleted since the
+            // forward move. There is no pending row to restore then; skipping
+            // it is better than failing the whole parent undo forever.
+            if (!row || typeof row.id !== "string") {
+              return handleRes(res, 400, false, "Invalid moved-task restore row");
+            }
+            if (!pendingById.has(row.id) || seenRestoreIds.has(row.id)) continue;
+            seenRestoreIds.add(row.id);
+            let due: Date | null = null;
+            if (row.scheduledAt) {
+              due = new Date(row.scheduledAt);
+              if (isNaN(due.getTime())) {
+                return handleRes(res, 400, false, "Invalid moved-task due date");
+              }
+            }
+            let reminder: Date | null = null;
+            if (row.remindAt) {
+              reminder = new Date(row.remindAt);
+              if (isNaN(reminder.getTime())) {
+                return handleRes(res, 400, false, "Invalid moved-task reminder");
+              }
+              if (reminder.getTime() <= Date.now()) reminder = null;
+            }
+            let anchor: number | null | undefined;
+            if (row.monthlyDay !== undefined) {
+              if (row.monthlyDay === null) {
+                anchor = null;
+              } else if (Number.isInteger(row.monthlyDay)) {
+                anchor = Math.min(31, Math.max(1, row.monthlyDay));
+              } else {
+                return handleRes(res, 400, false, "Invalid monthly anchor");
+              }
+            }
+            restoreRows.push({
+              id: row.id,
+              task: pendingById.get(row.id),
+              due,
+              monthlyDay: anchor,
+              remindAt: reminder,
+            });
+          }
+        }
         const movedTasks: any[] = [];
         if (deferTo === null) {
           moveDueDate(task, null);
@@ -454,6 +551,28 @@ const taskHandler = catchAsyncError(async (req: NextApiRequest, res: NextApiResp
             movedTasks.push(mapTask(child));
           }
         }
+        // Apply child restores after the forward move so the saved response
+        // reflects the undone state, not the intermediate one. Assigning the
+        // recorded instant directly (rather than re-deriving a lead) restores a
+        // reminder that the forward move had dropped as already past.
+        for (const row of restoreRows) {
+          const child = row.task;
+          child.scheduledAt = row.due;
+          if (row.monthlyDay !== undefined) {
+            child.monthlyDay = row.monthlyDay;
+          } else if (child.recurrence === "monthly") {
+            setMonthlyDay(child, row.due);
+          }
+          child.remindAt = row.remindAt;
+          child.remindedAt = null;
+          child.repeatUntil = task.repeatUntil || null;
+          child.updatedAt = new Date();
+          await child.save();
+          const idx = movedTasks.findIndex((m: any) => m.id === row.id);
+          if (idx >= 0) movedTasks[idx] = mapTask(child);
+          else movedTasks.push(mapTask(child));
+        }
+
         // Undo of a reschedule replays the reminder that existed before the
         // move. Deriving it from the current lead cannot restore one the
         // forward move dropped for landing in the past, so an explicitly
@@ -573,17 +692,15 @@ const taskHandler = catchAsyncError(async (req: NextApiRequest, res: NextApiResp
         // removing the pending occurrence(s) this task spawned, so a quick
         // complete→reopen doesn't leave a phantom future task behind.
         if (!completed && task.recurrence && task.recurrence !== "none") {
-          const orphans = await Task.find({
-            user: task.user,
-            baseTaskId: task._id,
-            completed: false,
-            trashed: { $ne: true },
-          });
-          if (orphans.length > 0) {
-            removedNextTaskIds = orphans.map((o: any) => o._id.toString());
-            await Task.deleteMany({
-              _id: { $in: orphans.map((o: any) => o._id) },
-            });
+          // A direct child can already be completed while its own successor is
+          // still pending (A -> B done -> C pending). The old one-level lookup
+          // saw only B, deleted nothing, and left C alive; completing A again
+          // then spawned a second C and forked the series. Remove the whole
+          // pending tail generated by this occurrence.
+          const orphanIds = await pendingDescendantIds(task);
+          if (orphanIds.length > 0) {
+            removedNextTaskIds = orphanIds.map((id: any) => id.toString());
+            await Task.deleteMany({ _id: { $in: orphanIds } });
           }
         }
 
@@ -620,13 +737,12 @@ const taskHandler = catchAsyncError(async (req: NextApiRequest, res: NextApiResp
             // silently ended the chain. Read the chain's dates once and split
             // them: an unfinished non-trashed row is the dedupe hit we want,
             // while history is skipped until we reach a date with no row.
-            const futureOccurrences = await Task.find({
-              user: task.user,
-              baseTaskId: task._id,
-              scheduledAt: { $gte: nextDue },
-            })
-              .select("scheduledAt completed trashed")
-              .lean();
+            const futureOccurrences = (await descendantRows(task))
+              .filter((row: any) => {
+                const at =
+                  row.scheduledAt instanceof Date ? row.scheduledAt : null;
+                return at && !isNaN(at.getTime()) && at.getTime() >= nextDue.getTime();
+              });
             const historyDates = new Set<number>();
             const liveDates = new Set<number>();
             for (const occurrence of futureOccurrences as any[]) {

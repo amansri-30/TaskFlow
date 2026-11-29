@@ -65,22 +65,16 @@ const logIn = catchAsyncError(
       return handleRes(res, 400, false, "Invalid email or password");
     }
 
-    // Refused before hashing, so a locked account cannot be used to burn server
-    // CPU. The message is the same one a wrong password gets, because "this
-    // account is locked" would confirm the address is registered and hand an
-    // attacker a target.
+    // A locked account is indistinguishable from a wrong password: same status,
+    // same body, and the same dummy bcrypt cost as the unknown-email branch. The
+    // old 429 with a countdown confirmed the address was registered (an unknown
+    // address never locks), so it was an enumeration oracle despite the comment
+    // claiming the opposite. The per-IP limiter still bounds how much CPU any
+    // one source can spend here, so paying the dummy hash is safe.
     const now = new Date();
     if (userWithPassword.lockedUntil && userWithPassword.lockedUntil > now) {
-      const minutes = Math.max(
-        1,
-        Math.ceil((userWithPassword.lockedUntil.getTime() - now.getTime()) / 60000)
-      );
-      return handleRes(
-        res,
-        429,
-        false,
-        `Too many failed attempts. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}`
-      );
+      await bcrypt.compare(password, DUMMY_HASH);
+      return handleRes(res, 400, false, "Invalid email or password");
     }
 
     const passwordMatched = await bcrypt.compare(password, userWithPassword.password);

@@ -19,9 +19,11 @@ import {
 import { Button } from "@/components/ui/button";
 import type { Task } from "@/types";
 import {
+  BREAK_MINUTE_OPTIONS,
   clearFocusSessions,
   DEFAULT_FOCUS_GOAL_MINUTES,
   durationFor,
+  FOCUS_MINUTE_OPTIONS,
   focusDayTotals,
   focusGoalStreak,
   formatTimer,
@@ -82,7 +84,7 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
     return () => clearInterval(timer);
   }, [state.running]);
 
-  const duration = durationFor(state.mode);
+  const duration = durationFor(state.mode, state.durations);
   const remaining =
     state.running && state.endAt !== null
       ? Math.max(0, state.endAt - now)
@@ -105,7 +107,10 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
           // session that ended yesterday to today's goal and streak.
           endedAt: state.endAt ?? Date.now(),
           taskId: state.taskId,
-          minutes: Math.round(durationFor("focus") / 60_000),
+          // Log the length actually configured for this round, not the old
+          // fixed 25 minutes; otherwise a 45-minute session under-counted the
+          // daily goal and the weekly chart.
+          minutes: Math.max(1, Math.round(state.durations.focus / 60_000)),
         })
       );
     }
@@ -131,7 +136,7 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
         // The toast is enough when the browser constructor is unavailable.
       }
     }
-  }, [state.mode, state.taskId, state.endAt, tasks]);
+  }, [state.mode, state.taskId, state.endAt, state.durations, tasks]);
 
   useEffect(() => {
     if (state.running && remaining <= 0 && !finishedRef.current) {
@@ -176,7 +181,7 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
       ...prev,
       running: false,
       endAt: null,
-      remainingMs: durationFor(prev.mode),
+      remainingMs: durationFor(prev.mode, prev.durations),
     }));
   };
 
@@ -187,8 +192,26 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
       mode,
       running: false,
       endAt: null,
-      remainingMs: durationFor(mode),
+      remainingMs: durationFor(mode, prev.durations),
     }));
+  };
+
+  const changeDuration = (mode: FocusMode, minutes: number) => {
+    finishedRef.current = false;
+    setState((prev) => {
+      const durations = { ...prev.durations, [mode]: minutes * 60_000 };
+      // Changing the length of the mode currently on screen restarts it at the
+      // new full length. Keeping a countdown derived from the old duration
+      // would make the progress bar and the logged minutes disagree.
+      if (prev.mode !== mode) return { ...prev, durations };
+      return {
+        ...prev,
+        durations,
+        running: false,
+        endAt: null,
+        remainingMs: durationFor(mode, durations),
+      };
+    });
   };
 
   const selectTask = (taskId: string) =>
@@ -249,7 +272,9 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold">Focus timer</h2>
           <span className="text-xs text-muted-foreground">
-            {state.mode === "focus" ? "25 min session" : "5 min break"}
+            {state.mode === "focus"
+              ? `${state.durations.focus / 60_000} min session`
+              : `${state.durations.break / 60_000} min break`}
           </span>
         </div>
 
@@ -266,6 +291,39 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
             </option>
           ))}
         </select>
+
+        <div className="flex items-center gap-2 text-xs">
+          <label className="flex flex-1 items-center gap-1.5">
+            <span className="text-muted-foreground">Focus</span>
+            <select
+              value={state.durations.focus / 60_000}
+              onChange={(e) => changeDuration("focus", Number(e.target.value))}
+              aria-label="Focus session length in minutes"
+              className="min-w-0 flex-1 rounded-md border bg-background px-1.5 py-1"
+            >
+              {FOCUS_MINUTE_OPTIONS.map((minutes) => (
+                <option key={minutes} value={minutes}>
+                  {minutes} min
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex flex-1 items-center gap-1.5">
+            <span className="text-muted-foreground">Break</span>
+            <select
+              value={state.durations.break / 60_000}
+              onChange={(e) => changeDuration("break", Number(e.target.value))}
+              aria-label="Break length in minutes"
+              className="min-w-0 flex-1 rounded-md border bg-background px-1.5 py-1"
+            >
+              {BREAK_MINUTE_OPTIONS.map((minutes) => (
+                <option key={minutes} value={minutes}>
+                  {minutes} min
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
 
         <div className="flex gap-1 rounded-md bg-muted p-1 text-xs">
           {(["focus", "break"] as const).map((mode) => (

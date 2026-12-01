@@ -1,5 +1,6 @@
 import { addDays, startOfDay, startOfWeek, addWeeks, addMonths } from "date-fns";
 import { upcomingSaturday } from "./quickParse";
+import { dateValueOf } from "./dueGroups";
 
 export type DeferPresetId =
   | "tomorrow"
@@ -99,9 +100,8 @@ export function resolveDeferPreset(
 
 /** Compact label for a due date, used in menus and toasts. */
 export function deferLabel(iso?: string | Date | null): string {
-  if (!iso) return "No due date";
-  const d = iso instanceof Date ? iso : new Date(iso);
-  if (isNaN(d.getTime())) return "No due date";
+  const d = dateValueOf(iso);
+  if (!d) return "No due date";
   return d.toLocaleDateString(undefined, {
     month: "short",
     day: "numeric",

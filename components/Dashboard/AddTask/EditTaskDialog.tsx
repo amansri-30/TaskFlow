@@ -28,6 +28,7 @@ import { listNames } from "@/lib/Data";
 import { useCustomLists } from "@/lib/customLists";
 import { RECURRENCE_OPTIONS, type Recurrence } from "@/lib/recurrence";
 import { normalizeTags } from "@/lib/tags";
+import { dateValueOf } from "@/lib/dueGroups";
 import { Task } from "@/types";
 import { cn } from "@/lib/utils";
 import { format } from "date-fns";
@@ -75,26 +76,24 @@ export function EditTaskDialogContent({
   // field". A clamped occurrence (Feb 28 for a Jan 31 series) must keep its
   // original anchor when only the notes change.
   const [initialDate] = useState<Date | undefined>(() => {
-    const raw = task.scheduledAt ?? task.date;
-    if (!raw) return undefined;
-    const d = new Date(raw);
-    return isNaN(d.getTime()) ? undefined : d;
+    // An imported date-only value means the user's calendar day, not UTC
+    // midnight. Parsing it raw made the picker (and the next save) move a
+    // Dec 1 task to Nov 30 west of Greenwich.
+    return dateValueOf(task.scheduledAt ?? task.date) ?? undefined;
   });
   const [selectedDate, setSelectedDate] = useState<Date | undefined>(initialDate);
   // Frozen at mount so the save can tell "user edited the reminder" from
   // "user opened the dialog and hit save".
   const [initialRemindAt] = useState(() => {
-    if (!task.remindAt) return "";
-    const d = new Date(task.remindAt);
+    const d = dateValueOf(task.remindAt);
     // datetime-local needs a local, second-precision value.
-    return isNaN(d.getTime()) ? "" : toLocalInputValue(d);
+    return d ? toLocalInputValue(d) : "";
   });
   const [remindAt, setRemindAt] = useState(initialRemindAt);
   // End of the repeat series, as a local YYYY-MM-DD value for <input type="date">.
   const [repeatUntil, setRepeatUntil] = useState(() => {
-    if (!task.repeatUntil) return "";
-    const d = new Date(task.repeatUntil);
-    if (isNaN(d.getTime())) return "";
+    const d = dateValueOf(task.repeatUntil);
+    if (!d) return "";
     const pad = (n: number) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   });

@@ -36,6 +36,7 @@ Undo2,
   Repeat,
   Copy,
   Pin,
+  Timer,
   TimerReset,
   StickyNote,
   Bell,
@@ -103,6 +104,13 @@ import { EditTaskDialogContent } from "./AddTask/EditTaskDialog";
 import ActivityHeatmap from "./ActivityHeatmap";
 import CommandPalette from "./CommandPalette";
 import FocusTimer from "./FocusTimer";
+import {
+  FOCUS_SESSIONS_EVENT,
+  focusMinutesForTask,
+  loadFocusSessions,
+  requestFocusTask,
+  type FocusSession,
+} from "@/lib/focusTimer";
 import {
   Select,
   SelectContent,
@@ -349,6 +357,10 @@ export default function TaskList({
   const [hideCompleted, setHideCompleted] = useState<boolean>(false);
   const [importing, setImporting] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Local focus history is deliberately not task data, but a row is a much
+  // better place to see "how long have I worked on this" than a popover menu.
+  // Re-read it whenever a session finishes or the log is cleared in the timer.
+  const [focusSessions, setFocusSessions] = useState<FocusSession[]>([]);
   /**
    * Bounded undo history for the batch toolbar, newest last.
    *
@@ -449,6 +461,14 @@ const [undoStack, setUndoStack] = useState<UndoEntry[]>(loadUndoStack);
       // ignore - undo still works for this session
     }
   }, [undoStack]);
+
+  useEffect(() => {
+    const reload = () => setFocusSessions(loadFocusSessions());
+    reload();
+    window.addEventListener(FOCUS_SESSIONS_EVENT, reload);
+    return () => window.removeEventListener(FOCUS_SESSIONS_EVENT, reload);
+  }, []);
+
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const selectionAnchorRef = useRef<string | null>(null);
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
@@ -873,7 +893,7 @@ const [undoStack, setUndoStack] = useState<UndoEntry[]>(loadUndoStack);
           recurrence,
           monthlyDay:
             recurrence === "monthly" && t.scheduledAt
-              ? new Date(t.scheduledAt).getDate()
+              ? dueDateOf(t)?.getDate()
               : undefined,
         })
       )
@@ -2099,10 +2119,7 @@ const trashedFiltered = trashView ? trashed.filter((t) => matchesSearch(t)) : []
     .sort((a, b) => b[1] - a[1])
     .slice(0, 12);
   const priorityRank: Record<string, number> = { high: 0, medium: 1, low: 2 };
-  const dueTime = (t: Task) =>
-    t.scheduledAt && !isNaN(new Date(t.scheduledAt).getTime())
-      ? new Date(t.scheduledAt).getTime()
-      : Number.MAX_SAFE_INTEGER;
+  const dueTime = (t: Task) => dueDateOf(t)?.getTime() ?? Number.MAX_SAFE_INTEGER;
   const createdAtTime = (t: Task) =>
     !t.createdAt || isNaN(new Date(t.createdAt).getTime())
       ? 0
@@ -2741,11 +2758,11 @@ function deferAnchor(
     void handleBatchDefer(
       (t) => {
         if (!hasDueDate(t)) return undefined;
-        const current = t.scheduledAt ? new Date(t.scheduledAt) : new Date(NaN);
-        const base =
-          !isNaN(current.getTime()) && isAfter(current, new Date())
-            ? current
-            : new Date();
+        // `dueDateOf` reads date-only values on the user's calendar; a raw
+        // `new Date(...)` shifted them by the UTC offset and could slide the
+        // whole selection by an hour (or a day) when shifted in bulk.
+        const current = dueDateOf(t);
+        const base = current && isAfter(current, new Date()) ? current : new Date();
         return addDays(base, days).toISOString();
       },
       `Shifted ${plural(shiftable.length, "task")} by ${plural(days, "day")}${
@@ -5132,6 +5149,8 @@ function deferAnchor(
                           onSnooze={handleSnooze}
                           onDelete={handleDelete}
                           onDuplicate={handleDuplicateTask}
+                          focusMinutes={focusMinutesForTask(focusSessions, task.id)}
+                          onFocusTask={requestFocusTask}
                           onSubtasks={handleSubtasks}
                           onRefresh={refresh}
                           onSetReminder={handleSetReminder}
@@ -5166,6 +5185,8 @@ function deferAnchor(
                     onSnooze={handleSnooze}
                     onDelete={handleDelete}
                     onDuplicate={handleDuplicateTask}
+                    focusMinutes={focusMinutesForTask(focusSessions, task.id)}
+                    onFocusTask={requestFocusTask}
                     onSubtasks={handleSubtasks}
                     onRefresh={refresh}
                     onSetReminder={handleSetReminder}
@@ -5211,6 +5232,8 @@ function deferAnchor(
                     onSnooze={handleSnooze}
                     onDelete={handleDelete}
                     onDuplicate={handleDuplicateTask}
+                    focusMinutes={focusMinutesForTask(focusSessions, task.id)}
+                    onFocusTask={requestFocusTask}
                     onSubtasks={handleSubtasks}
                     onRefresh={refresh}
                     onSetReminder={handleSetReminder}
@@ -5322,6 +5345,8 @@ function TaskItem({
   onSnooze,
   onDelete,
   onDuplicate,
+  focusMinutes,
+  onFocusTask,
   onSubtasks,
   onRefresh,
   onSetReminder,
@@ -5341,6 +5366,8 @@ function TaskItem({
   onSnooze: (task: Task) => void;
   onDelete: (task: Task, series?: boolean) => void;
   onDuplicate: (task: Task) => void;
+  focusMinutes: number;
+  onFocusTask: (taskId: string) => void;
   onSubtasks: (task: Task, subtasks: Subtask[]) => void;
   onRefresh: () => void;
   onSetReminder: (task: Task, remindAt: string | null) => void;
@@ -5515,6 +5542,27 @@ function TaskItem({
         >
           <Pin className={`h-4 w-4 ${task.pinned ? "fill-amber-500" : ""}`} />
         </button>
+        {!task.completed && (
+          <>
+            {focusMinutes > 0 && (
+              <span
+                className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
+                title={`${focusMinutes} focus minute${focusMinutes === 1 ? "" : "s"} logged for this task`}
+              >
+                {focusMinutes}m
+              </span>
+            )}
+            <button
+              type="button"
+              aria-label={`Focus on ${task.title}`}
+              title="Start a focus session for this task"
+              onClick={() => onFocusTask(task.id)}
+              className="p-1 rounded text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950"
+            >
+              <Timer className="h-4 w-4" />
+            </button>
+          </>
+        )}
         {!task.completed && task.recurrence && task.recurrence !== "none" && (
           <button
             aria-label={`Snooze ${task.title}`}
@@ -6138,9 +6186,8 @@ function RecurrenceLabel({
 
 function DueLabel({ task, neutral = false }: { task: Task; neutral?: boolean }) {
   const { scheduledAt, completed } = task;
-  const due = scheduledAt ? new Date(scheduledAt) : null;
-  const invalid = !due || isNaN(due.getTime());
-  if (invalid || !due) return null;
+  const due = dueDateOf({ scheduledAt });
+  if (!due) return null;
 
   const today = new Date();
   let label: string;

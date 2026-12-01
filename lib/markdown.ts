@@ -1,5 +1,5 @@
 import { format } from "date-fns";
-import { dueDateOf } from "./dueGroups";
+import { dateValueOf, dueDateOf } from "./dueGroups";
 import { recurrenceLabel } from "./recurrence";
 import type { Task } from "@/types";
 
@@ -13,8 +13,8 @@ function inline(value: string): string {
 }
 
 function formatDay(value: string): string | null {
-  const date = new Date(value);
-  return isNaN(date.getTime()) ? null : format(date, "MMM d, yyyy");
+  const date = dateValueOf(value);
+  return date ? format(date, "MMM d, yyyy") : null;
 }
 
 function dueText(task: Task): string {

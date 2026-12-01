@@ -8,6 +8,7 @@ import { CalendarDays, AlertCircle, CheckCircle2 } from "lucide-react";
 import axios from "axios";
 import { Task } from "@/types";
 import { TASKS_CHANGED_EVENT } from "@/lib/taskEvents";
+import { dueDateOf } from "@/lib/dueGroups";
 import { isSameDay, startOfDay, isBefore } from "date-fns";
 
 import NotificationSnooze01Icon from "@/public/svg/icons/NotificationSnooze01Icon";
@@ -91,14 +92,14 @@ export default function NotificationButton() {
 
   const today = startOfDay(new Date());
   const dueToday = tasks.filter((t) => {
-    if (t.completed || !t.scheduledAt) return false;
-    const d = new Date(t.scheduledAt);
-    return !isNaN(d.getTime()) && isSameDay(d, today);
+    if (t.completed) return false;
+    const d = dueDateOf(t);
+    return !!d && isSameDay(d, today);
   });
   const overdue = tasks.filter((t) => {
-    if (t.completed || !t.scheduledAt) return false;
-    const d = new Date(t.scheduledAt);
-    return !isNaN(d.getTime()) && isBefore(d, today);
+    if (t.completed) return false;
+    const d = dueDateOf(t);
+    return !!d && isBefore(d, today);
   });
 
   const alertCount = dueToday.length + overdue.length;
@@ -119,10 +120,10 @@ export default function NotificationButton() {
           <p className="truncate text-xs text-muted-foreground">
             {isOverdue
               ? "Overdue"
-              : new Date(t.scheduledAt).toLocaleDateString(undefined, {
+              : (dueDateOf(t)?.toLocaleDateString(undefined, {
                   month: "short",
                   day: "numeric",
-                })}
+                }) ?? "")}
           </p>
         )}
       </div>

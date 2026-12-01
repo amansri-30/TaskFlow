@@ -24,6 +24,7 @@ import {
   DEFAULT_FOCUS_GOAL_MINUTES,
   durationFor,
   FOCUS_MINUTE_OPTIONS,
+  FOCUS_TASK_EVENT,
   focusDayTotals,
   focusGoalStreak,
   formatTimer,
@@ -59,6 +60,9 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
   const [goalDraft, setGoalDraft] = useState(String(DEFAULT_FOCUS_GOAL_MINUTES));
   const [logOpen, setLogOpen] = useState(false);
   const finishedRef = useRef(false);
+  // The row action arrives as a window event, so the listener needs the latest
+  // timer without being rebound on every tick.
+  const stateRef = useRef(state);
 
   useEffect(() => {
     setState(loadFocusTimer());
@@ -71,8 +75,40 @@ export default function FocusTimer({ tasks }: { tasks: Task[] }) {
   }, []);
 
   useEffect(() => {
+    stateRef.current = state;
     if (hydrated) saveFocusTimer(state);
   }, [state, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const onFocusRequest = (event: Event) => {
+      const id = (event as CustomEvent<{ taskId?: string }>).detail?.taskId;
+      if (!id) return;
+      // Switching tasks mid-run would credit the whole session to the new row.
+      // Refuse instead of silently moving the target or dropping the progress.
+      if (stateRef.current.running) {
+        toast.error("Pause the current focus session before focusing another task");
+        return;
+      }
+      const startedAt = Date.now();
+      finishedRef.current = false;
+      setNow(startedAt);
+      setState((prev) => {
+        const base = durationFor("focus", prev.durations);
+        return {
+          ...prev,
+          mode: "focus",
+          taskId: id,
+          running: true,
+          endAt: startedAt + base,
+          remainingMs: base,
+        };
+      });
+      toast.success("Focus session started for this task");
+    };
+    window.addEventListener(FOCUS_TASK_EVENT, onFocusRequest);
+    return () => window.removeEventListener(FOCUS_TASK_EVENT, onFocusRequest);
+  }, [hydrated]);
 
   useEffect(() => {
     // A paused timer still needs a clock: the log's "Today" bucket and the

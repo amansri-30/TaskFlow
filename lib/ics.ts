@@ -1,5 +1,6 @@
 import type { Task } from "@/types";
 import { csvTimestamp } from "./csv";
+import { dateValueOf } from "./dueGroups";
 import { recurrenceLabel } from "./recurrence";
 
 /**
@@ -57,9 +58,8 @@ export function icsEscape(value: unknown): string {
  * "invalid date" and skip the task instead of emitting a broken property.
  */
 export function icsTimestamp(iso?: string | null): string | null {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (isNaN(d.getTime())) return null;
+  const d = dateValueOf(iso);
+  if (!d) return null;
   return (
     `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}` +
     `T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`
@@ -164,7 +164,9 @@ function icsRecurrence(task: Task): string | null {
     const day =
       typeof task.monthlyDay === "number" && task.monthlyDay >= 1 && task.monthlyDay <= 31
         ? task.monthlyDay
-        : new Date(task.scheduledAt as string).getUTCDate();
+        : // The anchor day belongs to the user's calendar, not to UTC. A
+          // local-midnight due date west of Greenwich is the previous UTC day.
+          dateValueOf(task.scheduledAt)?.getDate() ?? 1;
     rule = `FREQ=MONTHLY;BYMONTHDAY=${day}`;
   } else if (frequency === "weekly") {
     rule = "FREQ=WEEKLY";
@@ -256,8 +258,13 @@ export function tasksToIcs(tasks: Task[], options: IcsOptions = {}): IcsExport {
   let skipped = 0;
 
   for (const task of tasks) {
-    const start = icsTimestamp(task.scheduledAt);
-    const startMs = task.scheduledAt ? new Date(task.scheduledAt).getTime() : NaN;
+    // Parse once and derive both DTSTART and the duration/VALARM offsets from
+    // the same instant. Using `new Date` here while `icsTimestamp` localises
+    // date-only values made DTEND land *before* DTSTART in negative offsets.
+    const startMs = dateValueOf(task.scheduledAt)?.getTime() ?? NaN;
+    const start = isNaN(startMs)
+      ? null
+      : icsTimestamp(new Date(startMs).toISOString());
     const uidSeed = task.id || task._id;
     if (!start || !uidSeed || isNaN(startMs)) {
       skipped += 1;
@@ -309,7 +316,7 @@ export function tasksToIcs(tasks: Task[], options: IcsOptions = {}): IcsExport {
       if (modified) lines.push(rawLine("LAST-MODIFIED", modified));
     }
 
-    const reminderMs = task.remindAt ? new Date(task.remindAt).getTime() : NaN;
+    const reminderMs = dateValueOf(task.remindAt)?.getTime() ?? NaN;
     if (!isNaN(reminderMs)) {
       // A DISPLAY alarm needs an ACTION, a TRIGGER and a DESCRIPTION. The body
       // is the task title so the notification is recognisable when it fires

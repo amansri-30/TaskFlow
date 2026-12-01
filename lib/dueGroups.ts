@@ -51,17 +51,19 @@ const NEXT_7_DAYS_LAST_INDEX = NEXT_7_DAYS - 1;
 const SATURDAY_OFFSET = 5;
 
 /**
- * The due date as a Date, or null when it is missing or unparseable. The two
- * views and the buckets must agree on this: a NaN date is *not* a date, so it
- * belongs to "No due date" rather than being silently dropped from the list.
+ * The one parser for every value that means "a moment on the user's calendar".
+ * Date-only values are local calendar days everywhere in the app; raw
+ * `new Date("2026-11-23")` is UTC midnight, still Nov 22 in the Americas.
+ * Keeping the rule here lets the bell, labels, exports and batch actions share
+ * the same interpretation instead of drifting one by one. A missing or NaN
+ * value is not a date, so callers can bucket it as "No due date" explicitly.
  */
-export const dueDateOf = (t: Pick<Task, "scheduledAt">): Date | null => {
-  if (!t.scheduledAt) return null;
-  // `new Date("2026-11-23")` is UTC midnight, which is still Nov 22 in the
-  // Americas. Exports and imports use date-only values for tasks that mean a
-  // local calendar day, so parse that shape in local time before bucketing.
-  if (typeof t.scheduledAt === "string") {
-    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(t.scheduledAt);
+export const dateValueOf = (
+  value: string | Date | number | null | undefined
+): Date | null => {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "string") {
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
     if (dateOnly) {
       const d = new Date(
         Number(dateOnly[1]),
@@ -71,9 +73,12 @@ export const dueDateOf = (t: Pick<Task, "scheduledAt">): Date | null => {
       return isNaN(d.getTime()) ? null : d;
     }
   }
-  const d = new Date(t.scheduledAt);
+  const d = new Date(value as string | number | Date);
   return isNaN(d.getTime()) ? null : d;
 };
+
+export const dueDateOf = (t: Pick<Task, "scheduledAt">): Date | null =>
+  dateValueOf(t.scheduledAt);
 
 export const hasDueDate = (t: Pick<Task, "scheduledAt">): boolean =>
   dueDateOf(t) !== null;

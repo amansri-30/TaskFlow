@@ -29,6 +29,22 @@ export const BREAK_MINUTE_OPTIONS = [5, 10, 15, 20] as const;
 
 const STORAGE_KEY = "taskflow:focus-timer";
 
+/**
+ * The timer and the task rows are siblings: a row cannot reach the popover's
+ * React state without lifting all of it into a context. These two window events
+ * are the small bridge — one asks the timer to focus a task, the other tells
+ * the rows about a finished session so their logged minutes stay live.
+ */
+export const FOCUS_TASK_EVENT = "taskflow:focus-task";
+export const FOCUS_SESSIONS_EVENT = "taskflow:focus-sessions";
+
+export function requestFocusTask(taskId: string): void {
+  if (typeof window === "undefined" || !taskId) return;
+  window.dispatchEvent(
+    new CustomEvent(FOCUS_TASK_EVENT, { detail: { taskId } })
+  );
+}
+
 export function durationFor(
   mode: FocusMode,
   durations: FocusDurations = DEFAULT_FOCUS_DURATIONS
@@ -181,6 +197,9 @@ export function recordFocusSession(session: FocusSession): FocusSession[] {
     .concat(session)
     .slice(-MAX_SESSIONS);
   persistSessions(sessions);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(FOCUS_SESSIONS_EVENT));
+  }
   return sessions;
 }
 
@@ -191,6 +210,19 @@ export function clearFocusSessions(): void {
   } catch {
     // Nothing else to do; the in-memory state is cleared by the caller.
   }
+  window.dispatchEvent(new Event(FOCUS_SESSIONS_EVENT));
+}
+
+/** Logged focus minutes for one task, used by the task rows. */
+export function focusMinutesForTask(
+  sessions: FocusSession[],
+  taskId: string | undefined
+): number {
+  if (!taskId) return 0;
+  return sessions.reduce(
+    (sum, session) => sum + (session.taskId === taskId ? session.minutes : 0),
+    0
+  );
 }
 
 /** Personal daily target, kept beside the session log it measures. */
